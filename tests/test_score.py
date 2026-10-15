@@ -341,6 +341,12 @@ class HostmemTests(unittest.TestCase):
         result = rss_mb_for_port(1)
         self.assertFalse(result.get("available", True))
 
+    def test_footprint_parser_reads_units(self):
+        from open_model_card.hostmem import parse_footprint
+        self.assertEqual(parse_footprint("Footprint: 35 MB (16384 bytes per page)"), 35.0)
+        self.assertEqual(parse_footprint("Footprint: 1.5 GB"), 1536.0)
+        self.assertIsNone(parse_footprint("no footprint line"))
+
 
 class BriefTests(unittest.TestCase):
     def test_blank_notes_are_marked(self):

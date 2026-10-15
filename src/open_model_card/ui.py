@@ -28,7 +28,7 @@ from open_model_card.compare import (
     recommend,
 )
 from open_model_card.discovery import scan_engines, scan_installed_apps
-from open_model_card.predict import fits, predict
+from open_model_card.predict import assess, predict
 from open_model_card.report import plain_summary, to_markdown
 from open_model_card.resource import collect as collect_resources
 from open_model_card.retention import enforce as retention_enforce
@@ -230,7 +230,7 @@ function renderSystem(data) {
   const freePill = (m.free_ram_mb && m.free_ram_mb < 8192) ? "warn" : "ok";
   $("resBar").innerHTML = [
     '<span class="pill ' + presPill + '">memory pressure: ' + pressure + '</span>',
-    '<span class="pill ' + freePill + '">free: ' + freeGB + ' GB</span>',
+    '<span class="pill ' + freePill + '">available: ' + freeGB + ' GB</span>',
     '<span class="pill">' + (m.swap_used_mb != null ? ('swap: ' + Math.round(m.swap_used_mb) + ' MB') : 'swap: n/a') + '</span>',
   ].join("");
   const engines = data.engines || [];
@@ -299,21 +299,21 @@ async function onModelPicked() {
   selectedModel = {id: obj.model.id, size_bytes: obj.model.size_bytes, state: obj.model.state};
   $("modelMeta").textContent = "Engine: " + obj.name + " · " + obj.url;
   try {
-    const data = await post("/api/predict", {url: obj.url, family: obj.family, model_id: obj.model.id});
-    if (data.fits && data.fits.ok) {
-      const v = data.fits;
-      const verdict = v.reason === "ok" ? "Fits with headroom." : "Fits, but tight. Close other apps first?";
-      $("fitsLine").innerHTML = '<span class="ok">Will use: ~' + v.predicted_mb + ' MB · ' + verdict + '</span>';
-      $("goBtn").disabled = false;
-      $("goBtn").textContent = "Go";
-      $("goBtn").dataset.override = "";
-    } else {
-      const reason = (data.fits && data.fits.reason) || "unknown";
-      $("fitsLine").innerHTML = '<span class="err-text">Will not fit: ' + reason + '. Close other apps and refresh, or click Go anyway to override.</span>';
-      $("goBtn").disabled = false;
-      $("goBtn").textContent = "Go anyway";
-      $("goBtn").dataset.override = "1";
-    }
+    const data = await post("/api/predict", {
+      url: obj.url,
+      family: obj.family,
+      model_id: obj.model.id,
+      size_bytes: obj.model.size_bytes || null
+    });
+    const fit = data.fits || {};
+    const verdict = fit.verdict || (fit.ok ? "fits" : "unknown");
+    const tone = (verdict === "fits" || verdict === "tight") && fit.confidence !== "low" ? "ok" : (verdict === "wont_fit" ? "err-text" : "warn-text");
+    $("fitsLine").className = "small " + tone;
+    $("fitsLine").textContent = fit.message || fit.reason || "Could not judge this model on this Mac.";
+    const allow = (verdict === "fits" || verdict === "tight") && fit.confidence !== "low";
+    $("goBtn").disabled = false;
+    $("goBtn").textContent = allow ? "Go" : "Go anyway";
+    $("goBtn").dataset.override = allow ? "" : "1";
   } catch (err) {
     $("fitsLine").textContent = "Could not predict size: " + plain(err);
     $("goBtn").disabled = false;
@@ -701,6 +701,7 @@ def _state_snapshot() -> dict:
             "swap_used_mb": machine.swap_used_mb,
             "available": machine.available,
             "reason": machine.reason,
+            "page_size": machine.page_size,
         },
         "engines": engines,
         "installed_apps": apps,
@@ -768,10 +769,39 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(200, {"ok": True, "url": data.get("url")})
                 return
             if path == "/api/predict":
-                pred = predict(data.get("model_id", ""), data.get("family", "llamacpp"), data.get("url", ""), data.get("api_key", ""))
-                free = _state_snapshot()["machine"].get("free_ram_mb")
-                f = fits(pred.bytes_predicted, free)
-                self._json(200, {"prediction": {"bytes": pred.bytes_predicted, "source": pred.source, "detail": pred.detail}, "fits": f})
+                family = data.get("family", "llamacpp")
+                api_key = data.get("api_key") or ""
+                if not api_key and family == "llamacpp":
+                    from open_model_card.engines.llamacpp import _hermes_key
+                    api_key = _hermes_key() or ""
+                if not api_key and family == "omlx":
+                    from open_model_card.engines.omlx import _omlx_key
+                    api_key = _omlx_key() or ""
+                pred = predict(
+                    data.get("model_id", ""),
+                    family,
+                    data.get("url", ""),
+                    api_key,
+                    known_size_bytes=data.get("size_bytes"),
+                    reports_dir=self.out_dir,
+                )
+                machine = collect_resources()
+                judged = assess(
+                    pred,
+                    total_mb=machine.total_ram_mb,
+                    free_mb=machine.free_ram_mb,
+                    pressure=machine.pressure,
+                    page_size=machine.page_size,
+                )
+                self._json(200, {
+                    "prediction": {
+                        "bytes": pred.bytes_predicted,
+                        "source": pred.source,
+                        "detail": pred.detail,
+                        "confidence": pred.confidence,
+                    },
+                    "fits": judged,
+                })
                 return
             if path == "/api/loaded":
                 from open_model_card.guard import find_loaded_model

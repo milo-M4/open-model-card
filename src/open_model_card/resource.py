@@ -8,6 +8,7 @@ resource-guard decisions before each test.
 from __future__ import annotations
 
 import platform
+import re
 import shutil
 import subprocess
 from dataclasses import dataclass
@@ -24,6 +25,7 @@ class SystemState:
     swap_used_mb: float | None = None
     reason: str = ""
     platform: str = platform.platform()
+    page_size: int | None = None
 
 
 def _run(cmd: list[str], timeout: float = 5.0) -> tuple[int, str]:
@@ -41,18 +43,44 @@ def _sysctl_int(name: str) -> int | None:
     return int(out)
 
 
-def _vm_stat_free_mb() -> int | None:
+def _page_size() -> int:
+    """Page size of this machine. Apple Silicon is 16384; a hardcoded 4096 under-counts RAM 4x."""
+    code, out = _run(["sysctl", "-n", "hw.pagesize"])
+    if code == 0 and out.isdigit():
+        return int(out)
+    return 16384 if platform.machine() in {"arm64", "aarch64"} else 4096
+
+
+def pages_to_mb(pages: int, page_size: int) -> float:
+    return round(pages * page_size / (1024 * 1024), 1)
+
+
+def _reclaimable_pages(vm_stat_text: str) -> int:
+    """Pages this Mac can give a model: free + inactive + speculative.
+
+    Purgeable is not added. It is already inside the other lists.
+    """
+    total = 0
+    for line in vm_stat_text.splitlines():
+        if any(label in line for label in ("Pages free:", "Pages inactive:", "Pages speculative:")):
+            digits = "".join(ch for ch in line if ch.isdigit())
+            if digits:
+                total += int(digits)
+    return total
+
+
+def _vm_stat_free_mb() -> float | None:
     code, out = _run(["vm_stat"])
     if code != 0:
         return None
-    page_size = 4096  # Apple ARM
-    free = 0
-    for line in out.splitlines():
-        if "Pages free" in line or "Pages inactive" in line:
-            digits = "".join(ch for ch in line if ch.isdigit())
-            if digits:
-                free += int(digits)
-    return round(free * page_size / (1024 * 1024), 1) if free else None
+    page_size = _page_size()
+    header = re.search(r"page size of (\d+) bytes", out)
+    if header:
+        page_size = int(header.group(1))
+    pages = _reclaimable_pages(out)
+    if not pages:
+        return None
+    return pages_to_mb(pages, page_size)
 
 
 def collect() -> SystemState:
@@ -63,6 +91,7 @@ def collect() -> SystemState:
     total_mb = _sysctl_int("hw.memsize")
     if total_mb is not None:
         total_mb = round(total_mb / (1024 * 1024), 1)
+    page_size = _page_size()
     free_mb = _vm_stat_free_mb()
 
     pressure_raw = _sysctl_int("kern.memorystatus_vm_pressure_level")
@@ -92,6 +121,8 @@ def collect() -> SystemState:
         free_ram_mb=free_mb,
         pressure=pressure,
         swap_used_mb=swap_used,
+        page_size=page_size,
+        reason=f"available = free + inactive + speculative pages at {page_size} bytes",
     )
 
 

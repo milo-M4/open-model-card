@@ -135,6 +135,34 @@ class PredictTests(unittest.TestCase):
         self.assertFalse(predict.fits(None, 10000)["ok"])
         self.assertFalse(predict.fits(1000, None)["ok"])
 
+    def test_kv_cache_uses_q8_block_size(self):
+        # 262144 ctx, 41 layers, 2 kv heads, head dim 256, q8_0 on both K and V.
+        # q8_0 is 34 bytes per 32 values.
+        self.assertEqual(predict.kv_bytes(262144, 41, 2, 256, "q8_0", "q8_0"), 11693719552)
+
+    def test_unknown_size_is_not_called_will_not_fit(self):
+        pred = predict.Prediction("missing", "llamacpp", None, "none", confidence="none", detail="no file")
+        judged = predict.assess(pred, total_mb=49152, free_mb=30000, pressure="normal", page_size=16384)
+        self.assertEqual(judged["verdict"], "unknown")
+        self.assertNotIn("Will not fit", judged["message"])
+        self.assertIn("this Mac", judged["message"])
+
+    def test_name_guess_is_labeled_not_measured(self):
+        pred = predict.predict("Nope-70B-Q8-Not-Installed", "llamacpp", "http://127.0.0.1:9/v1", "")
+        self.assertEqual(pred.source, "name-estimate")
+        self.assertIn("Not measured on this Mac", pred.detail)
+        judged = predict.assess(pred, total_mb=49152, free_mb=30000, pressure="normal")
+        self.assertIn("not measured", judged["message"].lower())
+        self.assertFalse(judged["ok"])
+
+    def test_page_math_uses_the_reported_page_size(self):
+        self.assertEqual(resource.pages_to_mb(64, 16384), 1.0)
+        self.assertEqual(resource.pages_to_mb(64, 4096), 0.2)
+        state = resource.collect()
+        if state.available:
+            self.assertEqual(state.page_size, resource._page_size())
+            self.assertGreaterEqual(state.page_size or 0, 4096)
+
 
 class ReportTests(unittest.TestCase):
     def test_machine_fingerprint_has_hostname_hash(self):

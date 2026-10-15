@@ -197,3 +197,12 @@ Every v1.0 card has:
 - Real LM Studio and Ollama live testing (only llama.cpp is running on this Mac)
 - Settings UI page (toggles exist in spec but no panel yet)
 - Per-machine calibration crowdsourcing for verdict thresholds
+
+---
+
+## 2026-10-11 — Fit check uses this Mac, not a generic "will not fit"
+
+- **Symptom**: Step 2 said "Will not fit: don't know the size" for almost every model, including models that do fit.
+- **Cause**: Available RAM used a hardcoded 4096-byte page. This Mac uses 16384, so free memory was counted at one quarter of the real reclaimable pages. The fit line also treated "size unknown" as "will not fit", and it ignored this machine's engine settings (context length and cache type).
+- **Fix**: Available RAM is free + inactive + speculative pages at this machine's page size. The model cost is the weight file on this Mac, plus context cache only when this server's settings and the local file both say how large that cache is. A name-only guess is labeled as not measured here. Saved cards are used only for this Mac, and only when they recorded a real resident size. Engine memory during a run uses `footprint`, because `ps` RSS misses mapped weights.
+
