@@ -90,6 +90,112 @@ def complete(base_url: str, model: str, prompt: str, api_key: str, timeout: floa
     return {"text": text, "elapsed_s": round(elapsed, 3), "usage": usage}
 
 
+def route_stream(base_url: str, model: str, prompt: str, api_key: str,
+                 timeout: float, request_id: str, force_leg: str = "",
+                 on_progress=None) -> dict:
+    """Bounded streaming observation; never return generated text or raw errors.
+
+    ``on_progress`` (if given) is called at most twice, while the stream is still
+    open, with a small metadata-only dict: ``{'event': 'stream_open', 'status': N}``
+    once the response headers arrive, and ``{'event': 'first_token'}`` when the
+    first content delta is seen. It never receives prompt or completion text.
+    """
+    import socket
+    import threading
+    started = time.monotonic()
+    if not 0 < timeout <= 300:
+        raise ValueError("timeout must be between 0 and 300 seconds")
+    payload = {"model": model, "messages": [{"role": "user", "content": prompt}],
+               "stream": True, "max_tokens": 16, "temperature": 0}
+    headers = {"Content-Type": "application/json", "Accept": "text/event-stream",
+               "X-Request-Id": request_id}
+    if api_key:
+        headers["Authorization"] = "Bearer " + api_key
+    if force_leg:
+        headers["X-Jev-Force-Leg"] = force_leg
+    req = urllib.request.Request(base_url.rstrip('/') + '/chat/completions',
+                                 json.dumps(payload).encode(), headers, method='POST')
+    result = {"status": None, "latency_s": None, "ttft_s": None,
+              "model": None, "models": [], "headers": {}, "error": None,
+              "done": False}
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            result['status'] = resp.status
+            if on_progress:
+                try: on_progress({'event': 'stream_open', 'status': resp.status})
+                except Exception: pass
+            result['headers'] = {k: resp.headers[k] for k in
+                                 ('X-Model', 'X-Provider', 'X-Request-Id') if resp.headers.get(k)}
+            sock = getattr(getattr(getattr(resp, 'fp', None), 'raw', None), '_sock', None)
+            timer = None
+            if sock is not None:
+                def expire():
+                    try: sock.shutdown(socket.SHUT_RDWR)
+                    except OSError: pass
+                timer = threading.Timer(max(0.001, timeout - (time.monotonic() - started)), expire)
+                timer.daemon = True
+                timer.start()
+            try:
+                total = 0
+                done = False
+                while True:
+                    if time.monotonic() - started >= timeout:
+                        raise TimeoutError
+                    raw = resp.readline(65537)
+                    total += len(raw)
+                    if len(raw) > 65536 or total > 1048576:
+                        result['error'] = 'response_limit'
+                        break
+                    if not raw:
+                        result['error'] = 'incomplete_stream'
+                        break
+                    line = raw.decode('utf-8').strip()
+                    if not line.startswith('data:'):
+                        continue
+                    blob = line[5:].strip()
+                    if blob == '[DONE]':
+                        done = True
+                        break
+                    try:
+                        event = json.loads(blob)
+                    except ValueError:
+                        result['error'] = 'stream_error'
+                        break
+                    if not isinstance(event, dict) or event.get('error'):
+                        result['error'] = 'stream_error'
+                        break
+                    mid = event.get('model')
+                    if isinstance(mid, str) and mid and mid not in result['models']:
+                        result['models'].append(mid)
+                        result['model'] = mid
+                    for choice in event.get('choices') or []:
+                        delta = choice.get('delta') or {}
+                        if delta.get('content') and result['ttft_s'] is None:
+                            result['ttft_s'] = round(time.monotonic() - started, 6)
+                            if on_progress:
+                                try: on_progress({'event': 'first_token'})
+                                except Exception: pass
+                if done:
+                    result['done'] = True
+                elif not result['error']:
+                    result['error'] = 'incomplete_stream'
+            finally:
+                if timer is not None:
+                    timer.cancel()
+    except urllib.error.HTTPError as exc:
+        result['status'] = exc.code
+        result['error'] = 'http_error'
+        exc.close()
+    except (TimeoutError, socket.timeout):
+        result['error'] = 'deadline_exceeded'
+    except (OSError, ValueError, TypeError, AttributeError):
+        result['error'] = 'invalid_or_unavailable_stream'
+    if time.monotonic() - started >= timeout:
+        result['error'] = 'deadline_exceeded'
+    result['latency_s'] = round(time.monotonic() - started, 6)
+    return result
+
+
 def stream_speed(base_url: str, model: str, api_key: str, timeout: float, max_tokens: int = 64) -> dict[str, Any]:
     """Short-prompt speed. This is not an 8k-prefill number."""
     prompt = "Count from 1 to 20. One number per line. No other words."

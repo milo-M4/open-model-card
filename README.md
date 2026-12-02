@@ -64,6 +64,23 @@ This tool does not call a model to write the recommendation. The operator fills 
 
 If the notes are still the blank template, the brief says so and tells the agent not to guess.
 
+## Route Monitor and Fallback Route Test
+
+Two extra panel sections answer a different question: not "how good is this model" but "did the route I configured actually run".
+
+**Live Route Monitor** watches one request. It names the router and the tier first, then the model that answered, in plain sentences. If a leg is skipped, it names the leg that failed, the plain reason, and the next leg.
+
+**Fallback Route Test** reads the intended route from the live policy (or the single model of a direct engine), shows it as a checklist before anything runs, then probes one bounded deterministic request per tier. It records expected versus actual provider and model, latency, first-token time, and status, and writes a route card to `reports/routes/` (JSON plus Markdown, separate from the model cards so compare never mixes them).
+
+Rules the code keeps:
+
+- Nothing is sent until you press **Show intended route** and then tick the consent box. The preview is tied to the policy file's hash; if the policy changes, the preview is stale and the run is refused.
+- The endpoint must be local (`127.0.0.1`), end in `/v1`, and carry no credentials in the URL.
+- A 200 alone is not proof of the route. Attribution comes from the router's decision log first, then the returned model field or headers, then the engine's `/v1/models`. When sources disagree the card says so.
+- The live router log has no request correlation ID, so a leg is only called verified when the log carries a matching request ID. Otherwise the verdict is NOT VERIFIED, never PASS.
+- Step-down after a live first-leg failure is **NOT TESTABLE by safe means**: there is no test hook, and this build never stops a provider or edits policy. The chain logic is covered by a synthetic fake-router fixture instead.
+- Reports contain metadata only. Raw log lines, prompt text, credentials, and provider bodies never reach the UI or a report.
+
 ## Control panel
 
 ```bash
@@ -114,7 +131,10 @@ The library is the product. The page is a caller.
 | `guard.py` | Refuse a run while another model is resident. |
 | `compare.py` | Per-job rules. Do not collapse these into one score. |
 | `brief.py` | The file an outside agent reads. Do not add a model call here. |
-| `report.py` | JSON, technical Markdown, and the plain sentences. |
+| `report.py` | JSON, technical Markdown, and the plain sentences. Route cards go to `reports/routes/`. |
+| `routing.py` | Read-only policy intent, request-correlated route observation, fallback test. No policy writes. |
+| `route_ui.py` | The route panel's backend. Preview, consent, and the bounded probe job. |
+| `engines/jevrouter.py` | Jev Router as an endpoint, with the extra decision-log read. |
 | `ui.py` | The panel. Keep labels in plain language. Do not bind beyond `127.0.0.1`. |
 
 Tests are stdlib `unittest`. `PYTHONPATH=src python3 -m unittest discover -s tests -v`.

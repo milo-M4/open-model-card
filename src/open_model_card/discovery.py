@@ -38,6 +38,7 @@ DEFAULT_PORTS: list[tuple[str, int]] = [
     ("omlx", 8000),
     ("ollama", 11434),
     ("lmstudio", 1234),
+    ("jevrouter", 4000),  # Jev Router default
 ]
 
 # Engine binary names to scan with pgrep.
