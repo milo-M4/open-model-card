@@ -99,12 +99,13 @@ def all_families() -> list[str]:
 
 # Import adapters so they register themselves on package import.
 def _load_adapters() -> None:
-    from open_model_card.engines import llamacpp, ollama, omlx, lmstudio
+    from open_model_card.engines import llamacpp, ollama, omlx, lmstudio, jevrouter
 
     register(llamacpp.LlamaCppAdapter())
     register(ollama.OllamaAdapter())
     register(omlx.OMLXAdapter())
     register(lmstudio.LMStudioAdapter())
+    register(jevrouter.JevRouterAdapter())
 
 
 _load_adapters()
