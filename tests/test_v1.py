@@ -42,8 +42,8 @@ class SchemaTests(unittest.TestCase):
 
 
 class EnginesTests(unittest.TestCase):
-    def test_all_four_adapters_registered(self):
-        self.assertEqual(set(all_families()), {"llamacpp", "ollama", "omlx", "lmstudio"})
+    def test_all_adapters_registered(self):
+        self.assertEqual(set(all_families()), {"llamacpp", "ollama", "omlx", "lmstudio", "jevrouter"})
 
     def test_each_adapter_has_name_and_family(self):
         for f in all_families():

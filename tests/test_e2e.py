@@ -10,7 +10,7 @@ import urllib.error
 from pathlib import Path
 from datetime import datetime
 
-sys.path.insert(0, "/Users/milo/Milo-Workspace/code/open-model-card/src")
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from open_model_card.cli import run_card
 from open_model_card.ui import serve
