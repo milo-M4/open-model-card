@@ -54,10 +54,12 @@ class ObservationTests(unittest.TestCase):
                 self.assertEqual(r['verdict'], 'FAIL')
                 self.assertEqual(r['actual'], {'provider': 'b', 'model': 'two'})
                 self.assertEqual([s['event'] for s in r['steps']], ['chain_retry', 'chain_ok', 'outcome'])
-                self.assertEqual(steps, r['steps'])
+                self.assertEqual(steps, r['events'])
+                self.assertEqual(r['events'][0]['event'], 'submitted')
+                self.assertTrue(all(isinstance(e.get('message'), str) and e['message'] for e in r['events']))
                 self.assertNotIn('SECRET', json.dumps(r))
                 check.assert_called_once_with(server.url, 'jev-router', 'SECRET')
-                self.assertEqual(server.requests[0][1]['X-Jev-Force-Leg'], 'a:one')
+                self.assertEqual(server.requests[0][1]['X-Jev-Force-Leg'], 'a/one')
 
     def test_guard_blocks_before_request(self):
         with patch.object(routing.guard, 'find_block', return_value='blocked'):
@@ -131,7 +133,7 @@ class ObservationTests(unittest.TestCase):
             routing.observe(server.url, 'jev-router', expected={'provider': 'a', 'model': 'one'}, timeout=2)
             routing.observe(server.url, 'llamacpp', family='llamacpp', expected={'provider': 'a', 'model': 'one'}, timeout=2)
             routing.observe(server.url, 'jev-router', timeout=2)
-        self.assertEqual(server.requests[0][1].get('X-Jev-Force-Leg'), 'a:one')
+        self.assertEqual(server.requests[0][1].get('X-Jev-Force-Leg'), 'a/one')
         self.assertNotIn('X-Jev-Force-Leg', server.requests[1][1])
         self.assertNotIn('X-Jev-Force-Leg', server.requests[2][1])
 
@@ -141,13 +143,43 @@ class ObservationTests(unittest.TestCase):
             report = routing.run_route_test(server.url, {'simple': [{'provider': 'local', 'model': 'simple-model'}],
                                                          'expert': [{'provider': 'remote', 'model': 'expert-model'}]},
                                             on_step=got.append, timeout=2)
-        self.assertEqual([r['tier'] for r in report['results']], ['simple', 'expert'])
+        self.assertEqual([r['intended_tier'] for r in report['results']], ['simple', 'expert'])
         self.assertEqual(report['results'][0]['verdict'], 'NOT VERIFIED')
         self.assertEqual(report['results'][0]['expected'], {'provider': 'local', 'model': 'simple-model'})
         self.assertIn('NOT TESTABLE', report['step_down'])
         self.assertEqual(report['summary']['total'], 2)
+        self.assertEqual(report['summary']['probes'], 2)
         self.assertEqual(len(server.requests), 2)
         self.assertTrue(all(v['verdict'] == 'NOT VERIFIED' for v in report['results']))
+
+    def test_route_test_probes_every_leg_in_turn(self):
+        with FakeRouter(lambda h: self._ok(h)) as server, patch.object(routing.guard, 'find_block', return_value=None), patch.object(routing, '_events', return_value=([], None)):
+            tiers = {'standard': [{'provider': 'a', 'model': 'one'},
+                                  {'provider': 'b', 'model': 'two'},
+                                  {'provider': 'c', 'model': 'three'}]}
+            report = routing.run_route_test(server.url, tiers, timeout=2)
+        self.assertEqual(len(server.requests), 3)
+        self.assertEqual(report['summary']['probes'], 3)
+        self.assertEqual(report['summary']['total'], 1)
+        row = report['results'][0]
+        self.assertEqual(row['intended_tier'], 'standard')
+        self.assertEqual([p['expected'] for p in row['probes']],
+                         [{'provider': 'a', 'model': 'one'}, {'provider': 'b', 'model': 'two'},
+                          {'provider': 'c', 'model': 'three'}])
+        self.assertEqual([r[1]['X-Jev-Force-Leg'] for r in server.requests],
+                         ['a/one', 'b/two', 'c/three'])
+
+    def test_run_route_test_keeps_observed_tier_distinct_from_intended(self):
+        with FakeRouter(lambda h: self._ok(h)) as server, patch.object(routing.guard, 'find_block', return_value=None):
+            rid = {}
+            def fake(path, before, req):
+                return ([{'event': 'outcome', 'source': 'decision_log', 'request_id': req,
+                          'final_provider': 'a', 'final_model': 'one', 'tier': 'expert'}], None)
+            with patch.object(routing, '_events', fake):
+                report = routing.run_route_test(server.url, {'standard': [{'provider': 'a', 'model': 'one'}]}, timeout=2)
+        row = report['results'][0]
+        self.assertEqual(row['intended_tier'], 'standard')
+        self.assertEqual(row['tier'], 'expert')
 
     def test_pass_requires_response_model_and_log_agreement(self):
         def no_model(h, rid):
@@ -193,6 +225,129 @@ class EngineTests(unittest.TestCase):
     def test_registered(self):
         from open_model_card.engines import REGISTRY
         self.assertEqual(REGISTRY['jevrouter'].family, 'jevrouter')
+
+
+class VerdictTests(unittest.TestCase):
+    """_chain_verdict must require a completed answer and justified step-downs."""
+    LEGS = [{'provider': 'a', 'model': 'one'}, {'provider': 'b', 'model': 'two'},
+            {'provider': 'c', 'model': 'three'}]
+
+    def _result(self, **kw):
+        base = {'disagreement': [], 'actual': None, 'status': 200, 'error': None,
+                'completed': True, 'steps': []}
+        base.update(kw)
+        return base
+
+    def test_incomplete_stream_never_passes(self):
+        r = self._result(actual={'provider': 'a', 'model': 'one'}, error='incomplete_stream', completed=False)
+        verdict, reason = routing._chain_verdict(r, [self.LEGS[0]], 'jevrouter')
+        self.assertEqual(verdict, 'FAIL')
+        self.assertIn('complete', reason)
+
+    def test_http_failure_fails(self):
+        r = self._result(actual=None, status=500, error='http_error', completed=False)
+        self.assertEqual(routing._chain_verdict(r, self.LEGS, 'jevrouter')[0], 'FAIL')
+
+    def test_timeout_fails(self):
+        r = self._result(actual=None, status=None, error='deadline_exceeded', completed=False)
+        self.assertEqual(routing._chain_verdict(r, self.LEGS, 'jevrouter')[0], 'FAIL')
+
+    def test_missing_completion_evidence_is_not_pass(self):
+        r = self._result(actual={'provider': 'a', 'model': 'one'})
+        r.pop('completed')
+        verdict, _reason = routing._chain_verdict(r, [self.LEGS[0]], 'jevrouter')
+        self.assertEqual(verdict, 'FAIL')
+
+    def test_step_down_requires_recorded_failures_for_every_intermediate_leg(self):
+        r = self._result(actual={'provider': 'c', 'model': 'three'},
+                         steps=[{'event': 'chain_retry', 'provider': 'a', 'model': 'one'}])
+        verdict, reason = routing._chain_verdict(r, self.LEGS, 'jevrouter')
+        self.assertEqual(verdict, 'FAIL')
+        self.assertIn('intermediate', reason)
+
+    def test_step_down_pass_when_all_intermediate_legs_recorded(self):
+        r = self._result(actual={'provider': 'c', 'model': 'three'},
+                         steps=[{'event': 'chain_retry', 'provider': 'a', 'model': 'one'},
+                                {'event': 'chain_skip', 'provider': 'b', 'model': 'two'}])
+        self.assertEqual(routing._chain_verdict(r, self.LEGS, 'jevrouter')[0], 'STEP-DOWN PASS')
+
+    def test_direct_engine_pass_requires_completion(self):
+        r = self._result(actual={'provider': 'llamacpp', 'model': 'one'}, completed=False)
+        self.assertEqual(routing._chain_verdict(r, [self.LEGS[0]], 'llamacpp')[0], 'FAIL')
+
+
+class LiveFeedTests(unittest.TestCase):
+    def test_observe_feed_is_incremental_and_plain_language(self):
+        def slow(h):
+            h.send_response(200); h.send_header('Content-Type', 'text/event-stream'); h.end_headers()
+            h.wfile.write(b'data: ' + json.dumps({'model': 'one', 'choices': [{'delta': {'content': 'x'}}]}).encode() + b'\n\n')
+            h.wfile.flush()
+            time.sleep(0.3)
+            h.wfile.write(b'data: [DONE]\n\n'); h.wfile.flush()
+        with FakeRouter(slow) as server, patch.object(routing.guard, 'find_block', return_value=None):
+            stamps = []
+            routing.observe(server.url, 'jev-router', on_step=lambda ev: stamps.append((time.monotonic(), ev)), timeout=3)
+        times = [t for t, _ in stamps]
+        self.assertGreater(times[-1] - times[0], 0.2)
+        events = [e['event'] for _, e in stamps]
+        self.assertEqual(events[0], 'submitted')
+        self.assertIn('waiting', events)
+        self.assertIn('completed', events)
+        self.assertTrue(all(isinstance(e.get('message'), str) and e['message'] for _, e in stamps))
+
+    def test_error_line_is_plain_language(self):
+        def fail(h):
+            h.send_response(503); h.end_headers(); h.wfile.write(b'SECRET')
+        with FakeRouter(fail) as server, patch.object(routing.guard, 'find_block', return_value=None):
+            events = []
+            r = routing.observe(server.url, 'jev-router', on_step=events.append, timeout=2)
+        self.assertEqual(r['verdict'], 'NOT VERIFIED')
+        last = events[-1]
+        self.assertEqual(last['event'], 'error')
+        self.assertIn('did not complete', last['message'])
+        self.assertNotIn('SECRET', json.dumps(r))
+
+    def test_uncorrelated_live_router_never_invents_a_tier(self):
+        with FakeRouter(lambda h: sse(h, [{'model': 'one', 'choices': [{'delta': {'content': 'x'}}]}])) as server, patch.object(routing.guard, 'find_block', return_value=None):
+            events = []
+            r = routing.observe(server.url, 'jev-router', on_step=events.append, timeout=2)
+        self.assertTrue(all('tier' not in e for e in events))
+        self.assertIn('cannot be shown', r['feed_note'])
+
+    def test_events_parse_timed_out_and_safe_reason_without_private_text(self):
+        with tempfile.TemporaryDirectory() as d:
+            log = Path(d) / 'events.jsonl'
+            def respond(h):
+                rid = h.headers['X-Request-Id']
+                with log.open('a') as f:
+                    f.write(json.dumps({'request_id': rid, 'chain_retry': {
+                        'provider': 'a', 'model': 'one', 'status': 503, 'timed_out': True,
+                        'reason': 'unavailable', 'error': 'SECRET traceback', 'note': 'user a@b.c'}}) + '\n')
+                sse(h, [{'model': 'one', 'choices': [{'delta': {'content': 'x'}}]}])
+            with FakeRouter(respond) as server, patch.object(routing.guard, 'find_block', return_value=None):
+                r = routing.observe(server.url, 'jev-router', decision_log=str(log), timeout=2)
+        step = r['steps'][0]
+        self.assertTrue(step['timed_out'])
+        self.assertEqual(step['reason'], 'unavailable')
+        self.assertNotIn('error', step)
+        self.assertNotIn('SECRET', json.dumps(r))
+        retry = [e for e in r['events'] if e['event'] == 'chain_retry'][0]
+        self.assertIn('timed out', retry['message'])
+        self.assertIn('unavailable', retry['message'])
+
+    def test_unsafe_reason_text_is_dropped(self):
+        with tempfile.TemporaryDirectory() as d:
+            log = Path(d) / 'events.jsonl'
+            def respond(h):
+                rid = h.headers['X-Request-Id']
+                with log.open('a') as f:
+                    f.write(json.dumps({'request_id': rid, 'chain_skip': {
+                        'provider': 'a', 'model': 'one', 'reason': 'User email SECRET@example.com'}}) + '\n')
+                sse(h, [{'model': 'one', 'choices': [{'delta': {'content': 'x'}}]}])
+            with FakeRouter(respond) as server, patch.object(routing.guard, 'find_block', return_value=None):
+                r = routing.observe(server.url, 'jev-router', decision_log=str(log), timeout=2)
+        self.assertNotIn('reason', r['steps'][0])
+        self.assertNotIn('SECRET', json.dumps(r))
 
 
 if __name__ == '__main__': unittest.main()

@@ -91,8 +91,15 @@ def complete(base_url: str, model: str, prompt: str, api_key: str, timeout: floa
 
 
 def route_stream(base_url: str, model: str, prompt: str, api_key: str,
-                 timeout: float, request_id: str, force_leg: str = "") -> dict:
-    """Bounded streaming observation; never return generated text or raw errors."""
+                 timeout: float, request_id: str, force_leg: str = "",
+                 on_progress=None) -> dict:
+    """Bounded streaming observation; never return generated text or raw errors.
+
+    ``on_progress`` (if given) is called at most twice, while the stream is still
+    open, with a small metadata-only dict: ``{'event': 'stream_open', 'status': N}``
+    once the response headers arrive, and ``{'event': 'first_token'}`` when the
+    first content delta is seen. It never receives prompt or completion text.
+    """
     import socket
     import threading
     started = time.monotonic()
@@ -109,10 +116,14 @@ def route_stream(base_url: str, model: str, prompt: str, api_key: str,
     req = urllib.request.Request(base_url.rstrip('/') + '/chat/completions',
                                  json.dumps(payload).encode(), headers, method='POST')
     result = {"status": None, "latency_s": None, "ttft_s": None,
-              "model": None, "models": [], "headers": {}, "error": None}
+              "model": None, "models": [], "headers": {}, "error": None,
+              "done": False}
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             result['status'] = resp.status
+            if on_progress:
+                try: on_progress({'event': 'stream_open', 'status': resp.status})
+                except Exception: pass
             result['headers'] = {k: resp.headers[k] for k in
                                  ('X-Model', 'X-Provider', 'X-Request-Id') if resp.headers.get(k)}
             sock = getattr(getattr(getattr(resp, 'fp', None), 'raw', None), '_sock', None)
@@ -161,7 +172,12 @@ def route_stream(base_url: str, model: str, prompt: str, api_key: str,
                         delta = choice.get('delta') or {}
                         if delta.get('content') and result['ttft_s'] is None:
                             result['ttft_s'] = round(time.monotonic() - started, 6)
-                if not done and not result['error']:
+                            if on_progress:
+                                try: on_progress({'event': 'first_token'})
+                                except Exception: pass
+                if done:
+                    result['done'] = True
+                elif not result['error']:
                     result['error'] = 'incomplete_stream'
             finally:
                 if timer is not None:

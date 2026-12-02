@@ -100,3 +100,21 @@ class RouteUITests(unittest.TestCase):
         self.assertIn('observed', md.lower())
         self.assertIn('standard', md)
         self.assertIn('chevron-low', md)
+
+    def test_route_markdown_lists_every_probe(self):
+        from open_model_card.report import route_markdown
+        report = {
+            'summary': 'one tier',
+            'results': [{
+                'intended_tier': 'standard',
+                'probes': [
+                    {'expected': {'provider': 'a', 'model': 'one'}, 'actual': {'provider': 'b', 'model': 'two'},
+                     'verdict': 'FAIL', 'status': 200, 'completed': False},
+                    {'expected': {'provider': 'b', 'model': 'two'}, 'actual': {'provider': 'b', 'model': 'two'},
+                     'verdict': 'PASS', 'status': 200, 'completed': True},
+                ],
+            }],
+        }
+        md = route_markdown(report)
+        self.assertIn('Leg 1 probe', md)
+        self.assertIn('Leg 2 probe', md)

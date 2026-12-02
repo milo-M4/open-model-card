@@ -62,7 +62,7 @@ class _FakeRouter(BaseHTTPRequestHandler):
         forced = self.headers.get("X-Jev-Force-Leg", "")
         self.seen.append(forced)
         first, second = self.chain[0], self.chain[1]
-        if self.mode == "stepdown" and forced == f'{first["provider"]}:{first["model"]}':
+        if self.mode == "stepdown" and forced == f'{first["provider"]}/{first["model"]}':
             self._log(rid, "chain_retry", {"provider": first["provider"], "model": first["model"], "status": 503})
             self._log(rid, "outcome", {"final_provider": second["provider"], "final_model": second["model"],
                                        "final_tier": "standard", "status": 200, "latency_ms": 4})
@@ -129,7 +129,7 @@ class StepDownTests(FakeRouterFixture):
 
     def test_forced_leg_header_names_the_expected_leg(self):
         self._run({"standard": CHAIN})
-        self.assertEqual(self.handler.seen, ["local:leg-one"])
+        self.assertEqual(self.handler.seen, ["local/leg-one", "gemini-api/leg-two"])
 
     def test_step_down_report_says_it_is_not_a_live_failure_test(self):
         report = self._run({"standard": CHAIN})
@@ -175,7 +175,7 @@ class DirectEngineTests(FakeRouterFixture):
         self.assertEqual(row["verdict"], "PASS")
         self.assertEqual(row["actual"], {"provider": "llamacpp", "model": "leg-one"})
         self.assertIn("models_endpoint", row["attribution"]["sources"])
-        self.assertEqual(row["tier"], "direct")
+        self.assertEqual(row["intended_tier"], "direct")
 
 
 if __name__ == "__main__":

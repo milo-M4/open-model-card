@@ -87,6 +87,10 @@ def route_markdown(report: dict) -> str:
         for step in row.get("steps", []):
             lines.append("\n" + cell(step.get("event") if isinstance(step, dict) else step) + ": "
                          + cell({k: v for k, v in step.items() if k != "event"} if isinstance(step, dict) else step))
+        for index, probe in enumerate(row.get("probes") or []):
+            lines.append("\nLeg %d probe: expected %s, actual %s, verdict %s, HTTP %s, completed %s." % (
+                index + 1, cell(probe.get("expected")), cell(probe.get("actual")),
+                cell(probe.get("verdict")), cell(probe.get("status")), cell(probe.get("completed"))))
         attr = row.get("attribution") or {}
         if attr.get("note"):
             lines.append("\nAttribution note: " + cell(attr["note"]))

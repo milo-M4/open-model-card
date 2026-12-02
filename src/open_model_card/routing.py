@@ -108,6 +108,63 @@ def _snapshot(path):
         return None
 
 
+_LEG_EVENTS = ('chain_retry', 'chain_skip', 'chain_stop', 'chain_ok', 'fallback', 'outcome')
+_SAFE_REASON = re.compile(r'[a-z][a-z0-9_]{0,31}\Z')
+_SAFE_ERROR_TEXT = {
+    'incomplete_stream': 'the stream ended before the answer finished',
+    'deadline_exceeded': 'it timed out',
+    'http_error': 'the endpoint returned an error status',
+    'stream_error': 'the stream was malformed',
+    'response_limit': 'the reply was larger than the read limit',
+    'invalid_or_unavailable_stream': 'the endpoint was unreachable or sent an unsupported reply',
+}
+_FEED_NOTE_CORRELATED = ('Router decision-log steps are read after the answer (the live router does not stream a '
+                         'correlated feed), so they are shown as a completed trace, not a live feed.')
+_FEED_NOTE_UNCORRELATED = ('The live router exposes no request-correlated decision log, so the router tier and '
+                           'per-leg steps cannot be shown; only the submitted / waiting / completed lines are live.')
+
+
+def _leg_label(provider, model):
+    if provider and model:
+        return '%s/%s' % (provider, model)
+    return provider or model or 'a leg'
+
+
+def _message(step):
+    """Plain-language, metadata-only rendering of one route step. Never invents a tier."""
+    event = step.get('event')
+    if step.get('source') == 'monitor':
+        return step.get('message', '')
+    if event == 'chain_retry':
+        why = ''
+        if step.get('timed_out'):
+            why = ' (timed out)'
+        elif step.get('status') is not None:
+            why = ' (status %s)' % step['status']
+        if step.get('reason'):
+            why += ' — %s' % step['reason'].replace('_', ' ')
+        return '%s failed%s — stepping down to the next leg.' % (_leg_label(step.get('provider'), step.get('model')), why)
+    if event == 'chain_skip':
+        return '%s was skipped — moving to the next leg.' % _leg_label(step.get('provider'), step.get('model'))
+    if event == 'chain_stop':
+        return 'The chain stopped with no further leg.'
+    if event == 'chain_ok':
+        suffix = ' on the "%s" tier' % step['tier'] if step.get('tier') else ''
+        return 'Answered by %s%s.' % (_leg_label(step.get('provider'), step.get('model')), suffix)
+    if event == 'fallback':
+        return 'Falling back to the next leg.'
+    if event == 'outcome':
+        suffix = ' on the "%s" tier' % step['tier'] if step.get('tier') else ''
+        return 'Done — answered by %s%s.' % (_leg_label(step.get('final_provider'), step.get('final_model')), suffix)
+    return ''
+
+
+def _recorded(leg, steps):
+    """True when the log recorded a failure or skip for this exact leg."""
+    return any((s.get('provider'), s.get('model')) == (leg['provider'], leg['model'])
+               for s in steps if s['event'] in ('chain_retry', 'chain_skip'))
+
+
 def _events(path, before, request_id):
     """Offsets limit reads; only a request_id establishes attribution."""
     if not path: return [], None
@@ -123,7 +180,7 @@ def _events(path, before, request_id):
             try: event = json.loads(line)
             except (ValueError, UnicodeError): continue
             if not isinstance(event, dict) or event.get('request_id') != request_id: continue
-            for kind in ('chain_retry', 'chain_skip', 'chain_stop', 'chain_ok', 'fallback', 'outcome'):
+            for kind in _LEG_EVENTS:
                 detail = event.get(kind)
                 if not isinstance(detail, dict): continue
                 step = {'event': kind, 'source': 'decision_log', 'request_id': request_id}
@@ -133,6 +190,13 @@ def _events(path, before, request_id):
                     except ValueError: pass
                 for key in ('status', 'leg'):
                     if type(detail.get(key)) is int: step[key] = detail[key]
+                if type(detail.get('timed_out')) is bool:
+                    step['timed_out'] = detail['timed_out']
+                for key in ('reason', 'failure', 'error_code'):
+                    value = detail.get(key)
+                    if isinstance(value, str) and _SAFE_REASON.fullmatch(value):
+                        step['reason'] = value
+                        break
                 steps.append(step)
         return steps, 'log_rotated' if rotated else None
     except OSError:
@@ -141,20 +205,47 @@ def _events(path, before, request_id):
 
 def observe(base_url, model, prompt=PROMPT, api_key='', family='jevrouter',
             decision_log='', expected=None, on_step=None, timeout=30) -> dict:
-    """Probe once, guarding before every completion; never mutate router policy."""
+    """Probe once, guarding before every completion; never mutate router policy.
+
+    Live steps are emitted through ``on_step`` as they happen: a ``submitted`` line
+    before the request, a ``waiting`` line once the stream is open, and a
+    ``completed`` or ``error`` line when the answer ends. Request-correlated
+    decision-log steps (when present) are read after the answer and emitted with
+    ``source='decision_log'``; ``result['feed_note']`` states that limitation.
+    """
     if guard.find_block(base_url, model, api_key):
         raise RuntimeError('Route probe blocked by residency guard')
     expected = _leg(expected) if expected is not None else None
     request_id = str(uuid.uuid4())
     before = _snapshot(decision_log) if decision_log else None
+    engine_name = 'Jev Router' if family == 'jevrouter' else family
+    events = []
+
+    def emit(event):
+        events.append(event)
+        if on_step:
+            on_step(dict(event))
+
+    def progress(event):
+        if event.get('event') == 'stream_open':
+            emit({'event': 'waiting', 'source': 'monitor', 'status': event.get('status'),
+                  'message': 'Sent to %s — waiting for an answer.' % engine_name})
+        elif event.get('event') == 'first_token':
+            emit({'event': 'first_token', 'source': 'monitor',
+                  'message': '%s started answering — waiting for the full reply.' % engine_name})
+
+    emit({'event': 'submitted', 'source': 'monitor', 'message': 'Prompt submitted.'})
     wire = client.route_stream(base_url, model, prompt, api_key, timeout, request_id,
-                               ':'.join(expected.values()) if expected and family == 'jevrouter' else '')
+                               '/'.join(expected.values()) if expected and family == 'jevrouter' else '',
+                               on_progress=progress)
+    completed = bool(wire['status'] == 200 and wire['error'] is None and wire.get('done'))
     steps, log_issue = _events(decision_log, before, request_id)
     for step in steps:
-        if on_step: on_step(dict(step))
+        emit(dict(step, message=_message(step)))
     result = {'verdict': 'NOT VERIFIED', 'expected': expected, 'actual': None,
               'tier': None, 'status': wire['status'], 'latency_s': wire['latency_s'],
-              'ttft_s': wire['ttft_s'], 'steps': steps, 'disagreement': [],
+              'ttft_s': wire['ttft_s'], 'steps': steps, 'events': events,
+              'completed': completed, 'disagreement': [],
               'attribution': {'request_id': request_id, 'verified': False, 'sources': {}},
               'engine': family, 'error': wire['error']}
     sources = result['attribution']['sources']
@@ -211,8 +302,20 @@ def observe(base_url, model, prompt=PROMPT, api_key='', family='jevrouter',
             result['disagreement'].append('header_provider and actual disagree')
     if result['disagreement']:
         result['attribution']['verified'] = False
-    elif actual and not wire['error'] and wire['status'] == 200:
+    elif actual and completed:
         result['verdict'] = 'PASS' if expected is None or expected == actual else 'FAIL'
+    if family == 'jevrouter':
+        result['feed_note'] = _FEED_NOTE_CORRELATED if steps else _FEED_NOTE_UNCORRELATED
+    if completed:
+        via = ''
+        if result['actual']:
+            via = ' via %s' % _leg_label(result['actual']['provider'], result['actual']['model'])
+        emit({'event': 'completed', 'source': 'monitor',
+              'message': 'Done — %s answered%s in %ss.' % (engine_name, via, wire['latency_s'])})
+    else:
+        reason = _SAFE_ERROR_TEXT.get(wire['error'], 'no completed answer was received')
+        emit({'event': 'error', 'source': 'monitor', 'error': wire['error'],
+              'message': '%s did not complete an answer: %s.' % (engine_name, reason)})
     return result
 
 
@@ -223,27 +326,33 @@ STEP_DOWN_NOT_TESTABLE = ('Step-down and failover after a live first-leg failure
 def _chain_verdict(result, legs, family):
     """Spec verdicts: PASS, STEP-DOWN PASS, FAIL. Ambiguity is NOT VERIFIED.
 
-    A 200 is not proof of the leg. When no source corroborates which leg answered,
-    or two sources disagree, the verdict is NOT VERIFIED, never PASS or FAIL.
+    A 200 is not proof of the leg. PASS and STEP-DOWN PASS require a completed
+    successful answer: status 200, no transport error, and evidence the stream
+    reached its end. A later leg is only a STEP-DOWN PASS when the log recorded a
+    failure or skip for every intermediate intended leg.
     """
     expected = legs[0] if family == 'jevrouter' else None
     actual = result['actual']
+    completed = result.get('completed', False)
     if result['disagreement']:
         return 'NOT VERIFIED', 'sources disagree; the serving leg is ambiguous'
     if actual is None:
         if result['status'] == 200 and not result['error']:
             return 'NOT VERIFIED', 'the reply arrived but no source proves which leg served it'
         return 'FAIL', 'the chain ended with no answer'
+    if not completed:
+        return 'FAIL', 'the request did not complete successfully'
     if expected is None:
         if actual.get('model') == legs[0]['model']:
             return 'PASS', 'the engine reported the configured model'
         return 'FAIL', 'the engine reported a different model than the one configured'
     if actual == expected:
         return 'PASS', 'the expected leg answered'
-    failed = any((step.get('provider'), step.get('model')) == (expected['provider'], expected['model'])
-                 for step in result['steps'] if step['event'] in ('chain_retry', 'chain_skip'))
-    if actual in legs[1:] and failed:
-        return 'STEP-DOWN PASS', 'the first leg failed and the next intended leg answered'
+    if actual in legs[1:]:
+        index = legs.index(actual)
+        if all(_recorded(legs[j], result['steps']) for j in range(index)):
+            return 'STEP-DOWN PASS', 'the failed legs were skipped and the next intended leg answered'
+        return 'FAIL', 'a later leg answered without recorded failures for the intermediate legs'
     if actual not in legs:
         return 'FAIL', 'answered by a leg outside the intended chain'
     return 'FAIL', 'actual differs from intended with no recorded reason'
@@ -251,30 +360,44 @@ def _chain_verdict(result, legs, family):
 
 def run_route_test(base_url, tiers, api_key='', family='jevrouter', decision_log='',
                    on_step=None, timeout=30, router_model='jev-router') -> dict:
-    """Observe one probe per tier using the tier's intended primary leg."""
+    """Probe every intended leg of every tier once, in order.
+
+    Each intended leg gets one forced-leg probe (direct engines get one probe for
+    the single model). The tier result carries the observed router tier in
+    ``tier`` and the intended tier name in ``intended_tier``; the two are never
+    conflated.
+    """
     if not isinstance(tiers, dict) or not tiers:
         raise ValueError('tiers must be a non-empty mapping')
     results = []
+    probes_total = 0
     for tier, legs in tiers.items():
         _token(tier)
         if not isinstance(legs, list) or not legs:
             raise ValueError('each tier needs a leg list')
-        _leg(legs[0])
-        result = observe(base_url, router_model if family == 'jevrouter' else _leg(legs[0])['model'],
-                         api_key=api_key, family=family, decision_log=decision_log,
-                         expected=_leg(legs[0]) if family == 'jevrouter' else None,
-                         on_step=on_step, timeout=timeout)
-        result['tier'] = tier
-        result['verdict'], result['verdict_reason'] = _chain_verdict(result, [_leg(x) for x in legs], family)
-        if result['verdict'] == 'NOT VERIFIED' and result['attribution']['sources']:
+        legs = [_leg(x) for x in legs]
+        probes = []
+        for leg in legs:
+            probes_total += 1
+            probes.append(observe(base_url, router_model if family == 'jevrouter' else leg['model'],
+                                  api_key=api_key, family=family, decision_log=decision_log,
+                                  expected=leg if family == 'jevrouter' else None,
+                                  on_step=on_step, timeout=timeout))
+        primary = probes[0]
+        result = dict(primary)
+        result['intended_tier'] = tier
+        result['leg_index'] = 0
+        result['probes'] = probes
+        result['verdict'], result['verdict_reason'] = _chain_verdict(result, legs, family)
+        if result['verdict'] == 'NOT VERIFIED' and primary['attribution']['sources']:
             result['attribution']['note'] = ('No request correlation in the router log, so the reply model '
                                              'field alone does not prove the leg.')
         results.append(result)
     counts = {}
     for result in results:
         counts[result['verdict']] = counts.get(result['verdict'], 0) + 1
-    return {'summary': {'total': len(results), 'counts': counts}, 'results': results,
-            'step_down': STEP_DOWN_NOT_TESTABLE}
+    return {'summary': {'total': len(results), 'probes': probes_total, 'counts': counts},
+            'results': results, 'step_down': STEP_DOWN_NOT_TESTABLE}
 
 
 def _scalar(value):
