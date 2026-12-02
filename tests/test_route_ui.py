@@ -36,3 +36,67 @@ class RouteUITests(unittest.TestCase):
                 start({'preview_id': 'missing', 'consent': True}, Path(tmp))
             with self.assertRaises(ValueError):
                 start({'preview_id': 'missing'}, Path(tmp))
+
+    def test_preview_counts_every_leg_not_every_tier(self):
+        """The honest probe count for a fallback run is the sum of the legs
+        across every tier, because the router runs each leg as its own probe.
+        Monitor mode still sends a single request."""
+        from open_model_card import route_ui
+        with tempfile.TemporaryDirectory() as tmp:
+            policy = Path(tmp) / 'policy.yaml'
+            policy.write_text(
+                'tiers:\n'
+                '  standard:\n'
+                '    chain:\n'
+                '      - provider: local\n'
+                '        model: qwen-test\n'
+                '      - provider: gemini\n'
+                '        model: flash-lite\n'
+                '  expert:\n'
+                '    provider: remote\n'
+                '    model: big\n'
+            )
+            body = {'mode': 'fallback', 'family': 'jevrouter',
+                    'url': 'http://127.0.0.1:4000/v1', 'model': 'auto'}
+            with patch.object(route_ui, 'POLICY', policy):
+                fallback = route_ui.preview(dict(body))
+                monitor = route_ui.preview(dict(body, mode='monitor'))
+        self.assertEqual(fallback['probes'], 3)
+        self.assertEqual(monitor['probes'], 1)
+
+    def test_route_feed_renders_plain_message_not_json(self):
+        """The live step feed must show the human message the router sent,
+        never a stringified event dictionary."""
+        feed_lines = [ln for ln in ui.PAGE.splitlines()
+                      if 'routeFeed\").textContent' in ln]
+        self.assertEqual(len(feed_lines), 1)
+        line = feed_lines[0]
+        self.assertIn('.message', line)
+        self.assertNotIn('JSON.stringify', line)
+
+    def test_route_markdown_separates_intended_from_observed_tier(self):
+        """A leg can be intended for one tier yet be observed on another, so
+        the report must show both rather than one ambiguous Tier column."""
+        from open_model_card.report import route_markdown
+        report = {
+            'summary': 'one leg probed',
+            'step_down': 'NOT TESTABLE by safe means',
+            'results': [{
+                'intended_tier': 'standard',
+                'leg_index': 2,
+                'tier': 'chevron-low',
+                'expected': {'provider': 'local', 'model': 'qwen-test'},
+                'actual': {'provider': 'gemini', 'model': 'flash-lite'},
+                'verdict': 'STEP-DOWN PASS',
+                'status': 200,
+                'latency_s': 0.1,
+                'ttft_s': 0.05,
+                'steps': [{'event': 'completed', 'message': 'the next intended leg answered',
+                           'source': 'decision_log'}],
+            }],
+        }
+        md = route_markdown(report)
+        self.assertIn('intended', md.lower())
+        self.assertIn('observed', md.lower())
+        self.assertIn('standard', md)
+        self.assertIn('chevron-low', md)

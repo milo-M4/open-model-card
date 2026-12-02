@@ -47,7 +47,9 @@ def preview(data):
     else:
         tiers = {'direct': [{'provider': settings['family'], 'model': settings['model']}]}
         digest = None
-    count = len(tiers) if settings['mode'] == 'fallback' else 1
+    # A fallback run observes one probe per intended leg, so the honest count
+    # sums the legs across every tier rather than counting tiers.
+    count = sum(len(legs) for legs in tiers.values()) if settings['mode'] == 'fallback' else 1
     if not 1 <= count <= 24:
         raise ValueError('Route must contain 1 to 24 probes. No request was sent.')
     token = uuid.uuid4().hex
@@ -81,10 +83,11 @@ def start(data, out_dir):
 
 def _worker(saved, api_key, out_dir):
     from open_model_card.routing import STEP_DOWN_NOT_TESTABLE, observe, run_route_test
-    def step(text):
+    def step(item):
+        # Keep the raw event dictionary; the UI renders its plain `message`.
         with LOCK:
             if len(JOB['steps']) < 500:
-                JOB['steps'].append(text)
+                JOB['steps'].append(item)
     settings = saved['settings']
     family = str(settings['family'])
     url = str(settings['url'])

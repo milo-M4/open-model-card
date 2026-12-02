@@ -635,7 +635,7 @@ async function routePoll() {
     const s = await getJson("/api/route/status");
     $("routeState").textContent = s.state;
     $("routeLamp").className = "lamp " + (s.state === "running" ? "yellow" : s.state === "error" ? "red" : "");
-    $("routeFeed").textContent = (s.steps || []).map(x => typeof x === "string" ? x : JSON.stringify(x)).join("\\n");
+    $("routeFeed").textContent = (s.steps || []).map(x => typeof x === "string" ? x : (x.message || x.event)).join("\\n");
     if (s.state === "done") $("routeResult").textContent = s.markdown + "\\nSaved: " + (s.paths || []).join(", ");
     if (s.state === "error") $("routeResult").textContent = s.error;
     if (s.state === "running") setTimeout(routePoll, 500);

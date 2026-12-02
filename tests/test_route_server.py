@@ -73,7 +73,8 @@ class RouteServerTests(unittest.TestCase):
         code, body = self._preview()
         self.assertEqual(code, 200)
         self.assertEqual(body["tiers"]["standard"][0]["model"], "qwen-test")
-        self.assertEqual(body["probes"], 1)
+        # The honest count sums every leg: the "standard" tier has two legs.
+        self.assertEqual(body["probes"], 2)
         self.assertIn("NOT TESTABLE", body["notice"])
 
     def test_preview_rejects_remote_and_credential_urls(self):

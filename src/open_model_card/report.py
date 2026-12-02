@@ -70,12 +70,16 @@ def route_markdown(report: dict) -> str:
     lines = ["# Route card", "", _summary(report), "",
              str(report.get("step_down", "NOT TESTABLE by safe means")), "",
              "## Technical record", "",
-             "| Tier | Expected | Actual | Verdict | HTTP | Seconds | First content (s) | Sources |",
-             "|---|---|---|---|---|---|---|---|"]
+             "Each intended leg is probed once. The intended tier is the tier the "
+             "policy placed the leg on; the observed tier is what the router log reported.",
+             "",
+             "| Tier (intended) | Leg | Tier (observed) | Expected | Actual | Verdict | HTTP | Seconds | First content (s) | Sources |",
+             "|---|---|---|---|---|---|---|---|---|---|"]
     for row in report.get("results", []):
         sources = (row.get("attribution") or {}).get("sources") or {}
         lines.append("| " + " | ".join([
-            cell(row.get("tier")), cell(row.get("expected")), cell(row.get("actual")),
+            cell(row.get("intended_tier")), cell(row.get("leg_index")), cell(row.get("tier")),
+            cell(row.get("expected")), cell(row.get("actual")),
             cell(row.get("verdict")), cell(row.get("status")), cell(row.get("latency_s")),
             cell(row.get("ttft_s")), cell(sorted(sources))]) + " |")
         for note in row.get("disagreement", []):
