@@ -154,6 +154,27 @@ PAGE = """<!DOCTYPE html>
     </div>
   </section>
 
+  <section class="panel" id="routePanel">
+    <div class="step">ROUTE TEST</div>
+    <h2>Route test</h2>
+    <p class="help">Watch one request or check each configured leg. Nothing runs until you approve the preview. Use only non-private prompts.</p>
+    <label for="routeMode">Mode</label>
+    <select id="routeMode"><option value="monitor">Live Route Monitor</option><option value="fallback">Fallback Route Test</option></select>
+    <label for="routeFamily">Endpoint type</label>
+    <select id="routeFamily"><option value="jevrouter">Jev Router</option><option value="llamacpp">llama.cpp</option><option value="omlx">oMLX</option><option value="ollama">Ollama</option><option value="lmstudio">LM Studio</option></select>
+    <label for="routeUrl">Local endpoint</label><input id="routeUrl" value="http://127.0.0.1:4000/v1">
+    <label for="routeModel">Model (auto for Jev Router)</label><input id="routeModel" value="auto">
+    <label for="routePrompt">Monitor prompt (fallback uses a fixed short prompt)</label><input id="routePrompt" maxlength="500" value="Reply with exactly ROUTEOK.">
+    <label for="routeKey">API key (optional; not saved)</label><input id="routeKey" type="password" autocomplete="off">
+    <div class="row"><button id="routePreview">Show intended route</button></div>
+    <pre id="routePlan">Show the route before you run. No completion sent.</pre>
+    <label><input id="routeConsent" type="checkbox">Other work is paused. I approve these bounded probes and possible provider charges.</label>
+    <button id="routeStart" disabled>Run shown route</button>
+    <p><span class="lamp" id="routeLamp"></span><span id="routeState">Idle</span></p>
+    <pre id="routeFeed" aria-live="polite">Observed steps only. Tier and attribution can be NOT VERIFIED.</pre>
+    <pre id="routeResult">Live step-down: NOT TESTABLE by safe means. No failure injection is available.</pre>
+  </section>
+
   <section class="panel" id="resultsPanel">
     <div class="step">RESULTS</div>
     <h2>Progress and cards</h2>
@@ -342,6 +363,7 @@ function showAddEngineModal() {
     <input id="addUrl" placeholder="http://127.0.0.1:9999/v1">
     <label class="lbl" for="addFamily">Engine family</label>
     <select id="addFamily">
+      <option value="jevrouter">Jev Router</option>
       <option value="llamacpp">llama.cpp</option>
       <option value="ollama">Ollama</option>
       <option value="omlx">oMLX</option>
@@ -586,6 +608,49 @@ $("resumeDiscard").onclick = async () => {
   $("topStatus").textContent = "Idle";
 };
 
+let routePreviewId = null;
+function invalidateRoute() {
+  routePreviewId = null;
+  $("routeStart").disabled = true;
+  $("routeConsent").checked = false;
+}
+for (const id of ["routeMode", "routeFamily", "routeUrl", "routeModel", "routePrompt"]) $(id).oninput = invalidateRoute;
+$("routeConsent").onchange = () => { $("routeStart").disabled = !routePreviewId || !$("routeConsent").checked; };
+$("routePreview").onclick = async () => {
+  invalidateRoute();
+  try {
+    const data = await post("/api/route/preview", {mode: $("routeMode").value, family: $("routeFamily").value, url: $("routeUrl").value, model: $("routeModel").value, prompt: $("routePrompt").value});
+    routePreviewId = data.preview_id;
+    const lines = [];
+    for (const [tier, legs] of Object.entries(data.tiers)) {
+      lines.push(tier + ":");
+      legs.forEach((leg, n) => lines.push("[ ] " + (n+1) + ". " + leg.provider + " / " + leg.model));
+    }
+    lines.push("Probes: " + data.probes, data.notice);
+    $("routePlan").textContent = lines.join("\\n");
+  } catch (err) { $("routePlan").textContent = plain(err); }
+};
+async function routePoll() {
+  try {
+    const s = await getJson("/api/route/status");
+    $("routeState").textContent = s.state;
+    $("routeLamp").className = "lamp " + (s.state === "running" ? "yellow" : s.state === "error" ? "red" : "");
+    $("routeFeed").textContent = (s.steps || []).map(x => typeof x === "string" ? x : JSON.stringify(x)).join("\\n");
+    if (s.state === "done") $("routeResult").textContent = s.markdown + "\\nSaved: " + (s.paths || []).join(", ");
+    if (s.state === "error") $("routeResult").textContent = s.error;
+    if (s.state === "running") setTimeout(routePoll, 500);
+  } catch (err) { $("routeResult").textContent = plain(err); }
+}
+$("routeStart").onclick = async () => {
+  $("routeStart").disabled = true;
+  try {
+    await post("/api/route/start", {preview_id: routePreviewId, consent: $("routeConsent").checked, api_key: $("routeKey").value});
+    $("routeKey").value = "";
+    invalidateRoute();
+    routePoll();
+  } catch (err) { $("routeResult").textContent = plain(err); }
+};
+routePoll();
 refreshSystem();
 checkResume();
 </script>
@@ -736,6 +801,10 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/":
             self._send(200, PAGE.encode(), "text/html; charset=utf-8")
             return
+        if path == "/api/route/status":
+            from open_model_card.route_ui import status
+            self._json(200, status())
+            return
         if path == "/api/state":
             self._json(200, _state_snapshot())
             return
@@ -759,6 +828,39 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = urlparse(self.path).path
+        if path.startswith("/api/route/"):
+            # Only same-origin JSON can initiate provider traffic. Reject browser
+            # cross-origin forms and DNS rebinding Host names before reading data.
+            origin = self.headers.get("Origin")
+            host = self.headers.get("Host", "")
+            try:
+                if urlparse("http://" + host).hostname not in ("127.0.0.1", "localhost", "::1"):
+                    raise ValueError('Local host required.')
+                if origin and origin != "http://" + host:
+                    raise ValueError('Same-origin request required.')
+                if self.headers.get("Content-Type", "").split(";")[0] != "application/json":
+                    raise ValueError('JSON required.')
+                length = int(self.headers.get("Content-Length", "0"))
+                if not 0 < length <= 8192:
+                    raise ValueError('Request size must be 1 to 8192 bytes.')
+                from open_model_card.route_ui import preview, start
+                data = self._read()
+                if not isinstance(data, dict):
+                    raise ValueError('Object required.')
+                if path == "/api/route/preview":
+                    self._json(200, preview(data))
+                elif path == "/api/route/start":
+                    with JOB_LOCK:
+                        if JOB['state'] == 'running':
+                            raise ValueError('A model card is running. Wait for it to finish.')
+                        self._json(200, start(data, self.out_dir))
+                else:
+                    self._json(404, {'error': 'not found'})
+            except (ValueError, OSError):
+                self._json(400, {'error': 'Route request rejected. Check local endpoint, preview, consent and policy format.'})
+            except Exception:
+                self._json(500, {'error': 'Route request failed. No verified result.'})
+            return
         try:
             data = self._read()
             if path == "/api/state":

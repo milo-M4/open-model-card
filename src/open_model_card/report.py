@@ -41,6 +41,68 @@ from open_model_card.schema import (
 )
 
 
+def _plain(value) -> str:
+    if isinstance(value, dict):
+        provider, model = value.get("provider"), value.get("model")
+        return f"{provider}/{model}" if provider and model else ", ".join(f"{k}={v}" for k, v in value.items())
+    if isinstance(value, list):
+        return "; ".join(_plain(v) for v in value)
+    return "unknown" if value is None else str(value)
+
+
+def _summary(report: dict) -> str:
+    if isinstance(report.get("summary"), str):
+        return report["summary"]
+    counts = (report.get("summary") or {}).get("counts") or {}
+    total = (report.get("summary") or {}).get("total", len(report.get("results", [])))
+    if not counts:
+        return "Route not verified."
+    parts = ", ".join(f"{k}: {v}" for k, v in sorted(counts.items()))
+    head = "The route you configured is the route that ran." if set(counts) == {"PASS"} else \
+        "The route did not fully match the configured route."
+    return f"{head} {total} leg(s) probed ({parts})."
+
+
+def route_markdown(report: dict) -> str:
+    """Plain summary before the comparable route evidence table."""
+    def cell(value):
+        return _plain(value).replace("|", "\\|").replace("\n", " ")
+    lines = ["# Route card", "", _summary(report), "",
+             str(report.get("step_down", "NOT TESTABLE by safe means")), "",
+             "## Technical record", "",
+             "| Tier | Expected | Actual | Verdict | HTTP | Seconds | First content (s) | Sources |",
+             "|---|---|---|---|---|---|---|---|"]
+    for row in report.get("results", []):
+        sources = (row.get("attribution") or {}).get("sources") or {}
+        lines.append("| " + " | ".join([
+            cell(row.get("tier")), cell(row.get("expected")), cell(row.get("actual")),
+            cell(row.get("verdict")), cell(row.get("status")), cell(row.get("latency_s")),
+            cell(row.get("ttft_s")), cell(sorted(sources))]) + " |")
+        for note in row.get("disagreement", []):
+            lines.append("\nSources disagree: " + cell(note))
+        for step in row.get("steps", []):
+            lines.append("\n" + cell(step.get("event") if isinstance(step, dict) else step) + ": "
+                         + cell({k: v for k, v in step.items() if k != "event"} if isinstance(step, dict) else step))
+        attr = row.get("attribution") or {}
+        if attr.get("note"):
+            lines.append("\nAttribution note: " + cell(attr["note"]))
+    return "\n".join(lines) + "\n"
+
+
+def write_route_report(report: dict, out_dir: Path) -> tuple[Path, Path]:
+    """Keep route cards out of the existing single-model comparison loader."""
+    import uuid
+    folder = Path(out_dir) / "routes"
+    folder.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    stem = folder / (stamp + "-" + uuid.uuid4().hex[:12])
+    card = dict(report, schema_version="route-1.0", tool="open-model-card", created=stamp)
+    json_path, md_path = stem.with_suffix(".json"), stem.with_suffix(".md")
+    json_path.write_text(json.dumps(card, indent=2) + "\n", encoding="utf-8")
+    md_path.write_text(route_markdown(card), encoding="utf-8")
+    return json_path, md_path
+
+
 def machine_fingerprint() -> dict:
     """Snapshot the machine. Called once per card run."""
     hostname_hash = "sha256:" + hashlib.sha256(socket.gethostname().encode()).hexdigest()[:16]
